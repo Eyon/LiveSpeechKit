@@ -60,6 +60,28 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
         self.audioSessionCategory = audioSessionCategory
         self.stopsOnAudioInterruption = stopsOnAudioInterruption
     }
+
+    public init(
+        language: LiveSpeechLanguage,
+        maxDuration: Duration? = .seconds(60),
+        contextualStrings: [String] = [],
+        audioLevelHistoryCount: Int = 24,
+        meterUpdateInterval: Duration = .milliseconds(75),
+        modelRetention: ModelRetention = .lingering,
+        audioSessionCategory: AudioSessionCategory = .record,
+        stopsOnAudioInterruption: Bool = true
+    ) {
+        self.init(
+            locale: language.locale,
+            maxDuration: maxDuration,
+            contextualStrings: contextualStrings,
+            audioLevelHistoryCount: audioLevelHistoryCount,
+            meterUpdateInterval: meterUpdateInterval,
+            modelRetention: modelRetention,
+            audioSessionCategory: audioSessionCategory,
+            stopsOnAudioInterruption: stopsOnAudioInterruption
+        )
+    }
 }
 
 /// Lifecycle phase of a `LiveSpeechSession`.

@@ -24,7 +24,7 @@ Add `LiveSpeechKit` via Swift Package Manager:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Eyon/LiveSpeechKit.git", from: "0.1.1")
+    .package(url: "https://github.com/Eyon/LiveSpeechKit.git", from: "0.2.0")
 ]
 ```
 
@@ -35,10 +35,10 @@ import LiveSpeechKit
 
 @State private var speech = LiveSpeechSession()
 
-// Start listening immediately
+// Start listening immediately (auto-resolves language from system preferences or pass an explicit LiveSpeechLanguage)
 speech.start(
     LiveSpeechConfiguration(
-        locale: Locale(identifier: "zh-Hans-CN"),
+        language: .resolvedPreference(),
         maxDuration: .seconds(60),
         contextualStrings: ["Purintor", "Typst"]
     )

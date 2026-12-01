@@ -130,4 +130,20 @@ struct LiveSpeechKitTests {
         #expect(session.phase == .idle)
         #expect(session.transcript == "")
     }
+
+    @Test("LiveSpeechLanguage.resolve prioritizes manual choice, preferred languages, then region")
+    func languageResolution() {
+        #expect(
+            LiveSpeechLanguage.resolve(manual: "ja", preferredLanguages: ["en-US"], regionCode: "CN") == .japanese
+        )
+        #expect(
+            LiveSpeechLanguage.resolve(manual: nil, preferredLanguages: ["zh-Hans-CN", "en-US"], regionCode: "US") == .chinese
+        )
+        #expect(
+            LiveSpeechLanguage.resolve(manual: nil, preferredLanguages: ["th-TH"], regionCode: "JP") == .japanese
+        )
+        #expect(
+            LiveSpeechLanguage.resolve(manual: nil, preferredLanguages: ["th-TH"], regionCode: "AU") == .english
+        )
+    }
 }
