@@ -23,7 +23,7 @@ public final class LiveSpeechSession {
 
     public var isBusy: Bool { phase != .idle }
 
-    /// Invoked if the session automatically finishes upon reaching `LiveSpeechConfiguration.maxDuration`.
+    /// Invoked if the session automatically finishes (due to `maxDuration` or an iOS audio interruption/route change).
     public var onAutoFinish: ((LiveSpeechResult) -> Void)?
     /// Invoked when `stop()` finishes draining results (not invoked when calling `await finish()` directly).
     public var onFinish: ((LiveSpeechResult) -> Void)?
@@ -37,6 +37,8 @@ public final class LiveSpeechSession {
     private var startupTask: Task<Void, Never>?
     private var resultTask: Task<Void, Never>?
     private var meterTask: Task<Void, Never>?
+    private var interruptionTask: Task<Void, Never>?
+    private var routeChangeTask: Task<Void, Never>?
     private var finishTask: Task<LiveSpeechResult, Never>?
 
     public init(audioLevelHistoryCount: Int = 24) {
@@ -82,6 +84,10 @@ public final class LiveSpeechSession {
             count: configuration.audioLevelHistoryCount
         )
         phase = .preparing
+
+        if configuration.stopsOnAudioInterruption {
+            startAudioSessionObservers(id: id)
+        }
 
         startupTask = Task {
             await runStartup(id: id, configuration: configuration)
@@ -340,6 +346,44 @@ public final class LiveSpeechSession {
         }
     }
 
+    private func startAudioSessionObservers(id: UUID) {
+        #if os(iOS)
+        interruptionTask = Task {
+            for await notification in NotificationCenter.default.notifications(
+                named: AVAudioSession.interruptionNotification
+            ) {
+                guard runID == id, isBusy else { return }
+                guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      AVAudioSession.InterruptionType(rawValue: rawType) == .began else {
+                    continue
+                }
+                let result = await finish()
+                if result != .cancelled {
+                    onAutoFinish?(result)
+                }
+                return
+            }
+        }
+
+        routeChangeTask = Task {
+            for await notification in NotificationCenter.default.notifications(
+                named: AVAudioSession.routeChangeNotification
+            ) {
+                guard runID == id, isBusy else { return }
+                guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      AVAudioSession.RouteChangeReason(rawValue: rawReason) == .oldDeviceUnavailable else {
+                    continue
+                }
+                let result = await finish()
+                if result != .cancelled {
+                    onAutoFinish?(result)
+                }
+                return
+            }
+        }
+        #endif
+    }
+
     private func fail(_ speechError: LiveSpeechError, id: UUID) {
         guard runID == id else { return }
         error = speechError
@@ -357,6 +401,10 @@ public final class LiveSpeechSession {
         resultTask = nil
         meterTask?.cancel()
         meterTask = nil
+        interruptionTask?.cancel()
+        interruptionTask = nil
+        routeChangeTask?.cancel()
+        routeChangeTask = nil
         finishTask = nil
 
         let activeAnalyzer = analyzer

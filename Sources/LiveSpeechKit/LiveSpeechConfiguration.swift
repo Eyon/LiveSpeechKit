@@ -38,6 +38,8 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
     public var modelRetention: ModelRetention
     /// Audio session category used on iOS.
     public var audioSessionCategory: AudioSessionCategory
+    /// Automatically finishes the session on iOS when an audio interruption begins or the active audio output route disconnects.
+    public var stopsOnAudioInterruption: Bool
 
     public init(
         locale: Locale = .current,
@@ -46,7 +48,8 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
         audioLevelHistoryCount: Int = 24,
         meterUpdateInterval: Duration = .milliseconds(75),
         modelRetention: ModelRetention = .lingering,
-        audioSessionCategory: AudioSessionCategory = .record
+        audioSessionCategory: AudioSessionCategory = .record,
+        stopsOnAudioInterruption: Bool = true
     ) {
         self.locale = locale
         self.maxDuration = maxDuration
@@ -55,6 +58,7 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
         self.meterUpdateInterval = meterUpdateInterval
         self.modelRetention = modelRetention
         self.audioSessionCategory = audioSessionCategory
+        self.stopsOnAudioInterruption = stopsOnAudioInterruption
     }
 }
 
