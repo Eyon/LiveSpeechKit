@@ -40,11 +40,6 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
     public var audioSessionCategory: AudioSessionCategory
     /// Automatically finishes the session on iOS when an audio interruption begins or the active audio output route disconnects.
     public var stopsOnAudioInterruption: Bool
-    /// Keeps the iOS `AVAudioSession` warm for this duration after capture stops (while immediately stopping
-    /// `AVAudioEngine` so the system microphone indicator turns off right away). Subsequent turns within this
-    /// window skip audio hardware cold-start latency. Automatically skipped if another app is playing audio,
-    /// or deactivated immediately on app backgrounding / `cooldown()`. Pass `nil` to deactivate immediately.
-    public var audioSessionWarmKeepAlive: Duration?
 
     public init(
         locale: Locale = .current,
@@ -54,8 +49,7 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
         meterUpdateInterval: Duration = .milliseconds(75),
         modelRetention: ModelRetention = .lingering,
         audioSessionCategory: AudioSessionCategory = .record,
-        stopsOnAudioInterruption: Bool = true,
-        audioSessionWarmKeepAlive: Duration? = .seconds(20)
+        stopsOnAudioInterruption: Bool = true
     ) {
         self.locale = locale
         self.maxDuration = maxDuration
@@ -65,7 +59,6 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
         self.modelRetention = modelRetention
         self.audioSessionCategory = audioSessionCategory
         self.stopsOnAudioInterruption = stopsOnAudioInterruption
-        self.audioSessionWarmKeepAlive = audioSessionWarmKeepAlive
     }
 
     public init(
@@ -76,8 +69,7 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
         meterUpdateInterval: Duration = .milliseconds(75),
         modelRetention: ModelRetention = .lingering,
         audioSessionCategory: AudioSessionCategory = .record,
-        stopsOnAudioInterruption: Bool = true,
-        audioSessionWarmKeepAlive: Duration? = .seconds(20)
+        stopsOnAudioInterruption: Bool = true
     ) {
         self.init(
             locale: language.locale,
@@ -87,8 +79,7 @@ public struct LiveSpeechConfiguration: Sendable, Equatable {
             meterUpdateInterval: meterUpdateInterval,
             modelRetention: modelRetention,
             audioSessionCategory: audioSessionCategory,
-            stopsOnAudioInterruption: stopsOnAudioInterruption,
-            audioSessionWarmKeepAlive: audioSessionWarmKeepAlive
+            stopsOnAudioInterruption: stopsOnAudioInterruption
         )
     }
 }

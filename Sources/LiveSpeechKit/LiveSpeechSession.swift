@@ -7,51 +7,13 @@ import Speech
 /// Apple's `SpeechAnalyzer` and `SpeechTranscriber` (iOS 26+ / macOS 26+).
 ///
 /// Design highlights:
-/// - Caches locale resolution, asset installation status, audio formats, and a standby prewarmed
-///   `SpeechAnalyzer` pipeline (`prewarm(_:)`) so repeated turns start in milliseconds.
-/// - Starts audio capture immediately and transitions to `.recording` without blocking on
-///   `analyzer.start(...)`, buffering opening PCM frames in an unbounded `AsyncStream`.
-/// - Runs all `AVAudioSession` and `AVAudioEngine` lifecycle work on a dedicated serial queue
-///   with optional short-lived `AVAudioSession` warm keep-alive (while immediately stopping
-///   `AVAudioEngine` so the system mic indicator turns off right away).
+/// - Starts audio capture immediately without blocking on `prepareToAnalyze`, buffering
+///   opening PCM frames in an unbounded `AsyncStream` while the on-device model spins up.
+/// - Runs all `AVAudioSession` and `AVAudioEngine` lifecycle work on a dedicated serial queue.
 /// - Deterministically finalizes and drains all pending transcription results on stop.
 @Observable
 @MainActor
 public final class LiveSpeechSession {
-    private struct FormatCacheKey: Hashable {
-        let localeIdentifier: String
-        let sampleRate: Double
-        let channelCount: UInt32
-        let commonFormatRaw: UInt
-        let isInterleaved: Bool
-
-        init(locale: Locale, inputFormat: AVAudioFormat) {
-            self.localeIdentifier = locale.identifier
-            self.sampleRate = inputFormat.sampleRate
-            self.channelCount = inputFormat.channelCount
-            self.commonFormatRaw = inputFormat.commonFormat.rawValue
-            self.isInterleaved = inputFormat.isInterleaved
-        }
-    }
-
-    private struct PrewarmedPipeline {
-        let locale: Locale
-        let contextualStrings: [String]
-        let modelRetention: LiveSpeechConfiguration.ModelRetention
-        let transcriber: SpeechTranscriber
-        let analyzer: SpeechAnalyzer
-
-        func matches(
-            locale: Locale,
-            contextualStrings: [String],
-            modelRetention: LiveSpeechConfiguration.ModelRetention
-        ) -> Bool {
-            self.locale.identifier == locale.identifier
-                && self.contextualStrings == contextualStrings
-                && self.modelRetention == modelRetention
-        }
-    }
-
     public private(set) var phase: LiveSpeechPhase = .idle
     public private(set) var transcript: String = ""
     public private(set) var elapsedSeconds: TimeInterval = 0
@@ -69,7 +31,6 @@ public final class LiveSpeechSession {
     public var onError: ((LiveSpeechError) -> Void)?
 
     private var runID: UUID?
-    private var activeConfiguration: LiveSpeechConfiguration?
     private var accumulator = TranscriptAccumulator()
     private var capture: AudioCaptureEngine?
     private var analyzer: SpeechAnalyzer?
@@ -80,14 +41,6 @@ public final class LiveSpeechSession {
     private var interruptionTask: Task<Void, Never>?
     private var routeChangeTask: Task<Void, Never>?
     private var finishTask: Task<LiveSpeechResult, Never>?
-
-    // Low-latency warm caches
-    private var cachedLocales: [String: Locale] = [:]
-    private var installedLocaleIDs: Set<String> = []
-    private var cachedTargetFormats: [FormatCacheKey: AVAudioFormat] = [:]
-    private var prewarmedPipeline: PrewarmedPipeline?
-    private var prewarmTask: Task<Void, Never>?
-    private var lastAutoPrewarmConfiguration: LiveSpeechConfiguration?
 
     public init(audioLevelHistoryCount: Int = 24) {
         self.audioLevels = Array(
@@ -114,43 +67,32 @@ public final class LiveSpeechSession {
         await SpeechTranscriber.supportedLocale(equivalentTo: locale)
     }
 
-    // MARK: - Prewarming & Cooldown
-
-    /// Silently prewarms locale resolution, asset status, and a standby `SpeechAnalyzer` with
-    /// contextual vocabulary in the background. Never accesses the microphone or `AVAudioSession`
-    /// and never triggers a permission prompt or microphone indicator.
-    public func prewarm(_ configuration: LiveSpeechConfiguration = .init()) {
-        guard SpeechTranscriber.isAvailable else { return }
-        lastAutoPrewarmConfiguration = configuration
-
-        if let existing = prewarmedPipeline,
-           let cachedLocale = cachedLocales[configuration.locale.identifier],
-           existing.matches(
-               locale: cachedLocale,
-               contextualStrings: configuration.contextualStrings,
-               modelRetention: configuration.modelRetention
-           ) {
+    /// Asks Apple's `SpeechAnalyzer` to load the installed on-device speech model for `locale`
+    /// into process-lifetime memory using `prepareToAnalyze(in: nil)`. Never accesses the
+    /// microphone, `AVAudioSession`, or triggers model downloads.
+    public static func prewarmModel(for locale: Locale) async {
+        guard SpeechTranscriber.isAvailable,
+              let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
             return
         }
-
-        prewarmTask?.cancel()
-        prewarmTask = Task { [weak self] in
-            await self?.runPrewarm(configuration: configuration)
+        let transcriber = SpeechTranscriber(
+            locale: resolved,
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: []
+        )
+        guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
+            return
         }
-    }
-
-    /// Releases any standby prewarmed pipeline and immediately deactivates any warm kept-alive
-    /// `AVAudioSession` when idle (e.g., when leaving a voice screen or entering background).
-    public func cooldown() {
-        prewarmTask?.cancel()
-        prewarmTask = nil
-        if let stale = prewarmedPipeline {
-            prewarmedPipeline = nil
-            Task {
-                await stale.analyzer.cancelAndFinishNow()
-            }
-        }
-        AudioCaptureEngine.deactivateAudioSessionIfIdle()
+        let analyzer = SpeechAnalyzer(
+            modules: [transcriber],
+            options: SpeechAnalyzer.Options(
+                priority: .utility,
+                modelRetention: .processLifetime
+            )
+        )
+        try? await analyzer.prepareToAnalyze(in: nil)
+        await analyzer.cancelAndFinishNow()
     }
 
     // MARK: - Lifecycle
@@ -161,8 +103,6 @@ public final class LiveSpeechSession {
 
         let id = UUID()
         runID = id
-        activeConfiguration = configuration
-        lastAutoPrewarmConfiguration = configuration
         accumulator.reset()
         transcript = ""
         elapsedSeconds = 0
@@ -199,9 +139,7 @@ public final class LiveSpeechSession {
         phase = .finishing
         meterTask?.cancel()
         meterTask = nil
-
-        let keepAliveSeconds = activeConfiguration?.audioSessionWarmKeepAlive.map(Self.seconds(from:))
-        capture?.stop(keepAliveSeconds: keepAliveSeconds)
+        capture?.stop()
         capture = nil
 
         let activeAnalyzer = analyzer
@@ -231,11 +169,7 @@ public final class LiveSpeechSession {
 
             let finalText = accumulator.trimmed
             transcript = finalText
-            let nextConfig = lastAutoPrewarmConfiguration
-            cleanup(cancelAnalyzer: false, keepAliveSeconds: keepAliveSeconds)
-            if let nextConfig {
-                prewarm(nextConfig)
-            }
+            cleanup(cancelAnalyzer: false)
             return finalText.isEmpty ? .empty : .transcript(finalText)
         }
 
@@ -253,90 +187,12 @@ public final class LiveSpeechSession {
 
     /// Immediately aborts the active session and clears the current transcript.
     public func cancel() {
-        let keepAliveSeconds = activeConfiguration?.audioSessionWarmKeepAlive.map(Self.seconds(from:))
         accumulator.reset()
         transcript = ""
-        cleanup(cancelAnalyzer: true, keepAliveSeconds: keepAliveSeconds)
+        cleanup(cancelAnalyzer: true)
     }
 
     // MARK: - Internal Pipeline
-
-    private func runPrewarm(configuration: LiveSpeechConfiguration) async {
-        guard !Task.isCancelled else { return }
-
-        guard let locale = await resolveLocale(for: configuration.locale) else { return }
-        guard !Task.isCancelled else { return }
-
-        let transcriber = Self.makeTranscriber(locale: locale)
-
-        if !installedLocaleIDs.contains(locale.identifier) {
-            let status = await AssetInventory.status(forModules: [transcriber])
-            guard !Task.isCancelled else { return }
-            guard status == .installed else { return }
-            installedLocaleIDs.insert(locale.identifier)
-        }
-
-        let analyzer = SpeechAnalyzer(
-            modules: [transcriber],
-            options: SpeechAnalyzer.Options(
-                priority: .userInitiated,
-                modelRetention: configuration.modelRetention.analyzerRetention
-            )
-        )
-
-        if !configuration.contextualStrings.isEmpty {
-            let context = AnalysisContext()
-            context.contextualStrings[.general] = configuration.contextualStrings
-            try? await analyzer.setContext(context)
-        }
-
-        guard !Task.isCancelled else {
-            await analyzer.cancelAndFinishNow()
-            return
-        }
-
-        if let old = prewarmedPipeline {
-            prewarmedPipeline = nil
-            Task {
-                await old.analyzer.cancelAndFinishNow()
-            }
-        }
-
-        prewarmedPipeline = PrewarmedPipeline(
-            locale: locale,
-            contextualStrings: configuration.contextualStrings,
-            modelRetention: configuration.modelRetention,
-            transcriber: transcriber,
-            analyzer: analyzer
-        )
-    }
-
-    private func resolveLocale(for requested: Locale) async -> Locale? {
-        if let cached = cachedLocales[requested.identifier] {
-            return cached
-        }
-        guard let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
-            return nil
-        }
-        cachedLocales[requested.identifier] = resolved
-        return resolved
-    }
-
-    private func consumePrewarmedPipeline(
-        locale: Locale,
-        configuration: LiveSpeechConfiguration
-    ) -> PrewarmedPipeline? {
-        guard let standby = prewarmedPipeline,
-              standby.matches(
-                  locale: locale,
-                  contextualStrings: configuration.contextualStrings,
-                  modelRetention: configuration.modelRetention
-              ) else {
-            return nil
-        }
-        prewarmedPipeline = nil
-        return standby
-    }
 
     private func runStartup(id: UUID, configuration: LiveSpeechConfiguration) async {
         let permitted = await Self.requestMicrophonePermission()
@@ -351,135 +207,114 @@ public final class LiveSpeechSession {
             return
         }
 
-        let keepAliveSeconds = configuration.audioSessionWarmKeepAlive.map(Self.seconds(from:))
-
-        // Begin activating AVAudioSession + AVAudioEngine immediately in parallel with Speech setup.
+        // Start audio session & engine setup in parallel with Speech locale/model checks.
         let capture = AudioCaptureEngine(category: configuration.audioSessionCategory)
         self.capture = capture
         async let inputFormatTask: AVAudioFormat = capture.prepareInputFormat()
 
-        guard let locale = await resolveLocale(for: configuration.locale) else {
-            capture.stop(keepAliveSeconds: nil)
+        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: configuration.locale) else {
+            capture.stop()
             fail(.unsupportedLocale(configuration.locale), id: id)
             return
         }
         guard runID == id else {
-            capture.stop(keepAliveSeconds: keepAliveSeconds)
+            capture.stop()
             return
         }
         resolvedLocale = locale
 
-        let transcriber: SpeechTranscriber
-        let analyzer: SpeechAnalyzer
+        let transcriber = SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: []
+        )
 
-        if let standby = consumePrewarmedPipeline(locale: locale, configuration: configuration) {
-            transcriber = standby.transcriber
-            analyzer = standby.analyzer
-            self.analyzer = analyzer
-        } else {
-            let freshTranscriber = Self.makeTranscriber(locale: locale)
+        let assetStatus = await AssetInventory.status(forModules: [transcriber])
+        guard runID == id else {
+            capture.stop()
+            return
+        }
 
-            if !installedLocaleIDs.contains(locale.identifier) {
-                let assetStatus = await AssetInventory.status(forModules: [freshTranscriber])
-                guard runID == id else {
-                    capture.stop(keepAliveSeconds: keepAliveSeconds)
-                    return
+        switch assetStatus {
+        case .unsupported:
+            capture.stop()
+            fail(.unsupportedLocale(locale), id: id)
+            return
+        case .supported, .downloading:
+            phase = .downloading
+            do {
+                if let installRequest = try await AssetInventory.assetInstallationRequest(
+                    supporting: [transcriber]
+                ) {
+                    try await installRequest.downloadAndInstall()
                 }
-
-                switch assetStatus {
-                case .unsupported:
-                    capture.stop(keepAliveSeconds: nil)
-                    fail(.unsupportedLocale(locale), id: id)
-                    return
-                case .supported, .downloading:
-                    phase = .downloading
-                    do {
-                        if let installRequest = try await AssetInventory.assetInstallationRequest(
-                            supporting: [freshTranscriber]
-                        ) {
-                            try await installRequest.downloadAndInstall()
-                        }
-                        installedLocaleIDs.insert(locale.identifier)
-                    } catch {
-                        capture.stop(keepAliveSeconds: nil)
-                        fail(.modelDownloadFailed(error.localizedDescription), id: id)
-                        return
-                    }
-                case .installed:
-                    installedLocaleIDs.insert(locale.identifier)
-                @unknown default:
-                    break
-                }
-                guard runID == id else {
-                    capture.stop(keepAliveSeconds: keepAliveSeconds)
-                    return
-                }
+            } catch {
+                capture.stop()
+                fail(.modelDownloadFailed(error.localizedDescription), id: id)
+                return
             }
+        case .installed:
+            break
+        @unknown default:
+            break
+        }
+        guard runID == id else {
+            capture.stop()
+            return
+        }
 
-            let freshAnalyzer = SpeechAnalyzer(
-                modules: [freshTranscriber],
-                options: SpeechAnalyzer.Options(
-                    priority: .userInitiated,
-                    modelRetention: configuration.modelRetention.analyzerRetention
-                )
+        let analyzer = SpeechAnalyzer(
+            modules: [transcriber],
+            options: SpeechAnalyzer.Options(
+                priority: .userInitiated,
+                modelRetention: configuration.modelRetention.analyzerRetention
             )
-            self.analyzer = freshAnalyzer
+        )
+        self.analyzer = analyzer
 
-            if !configuration.contextualStrings.isEmpty {
-                let context = AnalysisContext()
-                context.contextualStrings[.general] = configuration.contextualStrings
-                do {
-                    try await freshAnalyzer.setContext(context)
-                } catch {
-                    // Contextual vocabulary is an optional accuracy hint; continue if unsupported for this locale.
-                }
-                guard runID == id else {
-                    capture.stop(keepAliveSeconds: keepAliveSeconds)
-                    await freshAnalyzer.cancelAndFinishNow()
-                    return
-                }
+        if !configuration.contextualStrings.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = configuration.contextualStrings
+            do {
+                try await analyzer.setContext(context)
+            } catch {
+                // Contextual vocabulary is an optional accuracy hint; continue if unsupported for this locale.
             }
-
-            transcriber = freshTranscriber
-            analyzer = freshAnalyzer
+            guard runID == id else {
+                capture.stop()
+                await analyzer.cancelAndFinishNow()
+                return
+            }
         }
 
         do {
             let inputFormat = try await inputFormatTask
             guard runID == id else {
-                capture.stop(keepAliveSeconds: keepAliveSeconds)
+                capture.stop()
                 await analyzer.cancelAndFinishNow()
                 return
             }
 
-            let formatKey = FormatCacheKey(locale: locale, inputFormat: inputFormat)
-            let targetFormat: AVAudioFormat
-            if let cached = cachedTargetFormats[formatKey] {
-                targetFormat = cached
-            } else {
-                let negotiated = await SpeechAnalyzer.bestAvailableAudioFormat(
-                    compatibleWith: [transcriber],
-                    considering: inputFormat
-                ) ?? inputFormat
-                cachedTargetFormats[formatKey] = negotiated
-                targetFormat = negotiated
-            }
+            let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: [transcriber],
+                considering: inputFormat
+            ) ?? inputFormat
             guard runID == id else {
-                capture.stop(keepAliveSeconds: keepAliveSeconds)
+                capture.stop()
                 await analyzer.cancelAndFinishNow()
                 return
             }
 
             let (inputStream, meterBox) = try await capture.startStreaming(targetFormat: targetFormat)
             guard runID == id else {
-                capture.stop(keepAliveSeconds: keepAliveSeconds)
+                capture.stop()
                 await analyzer.cancelAndFinishNow()
                 return
             }
 
-            // Transition to `.recording` immediately once the microphone tap is live!
-            // `inputStream` is unbounded and buffers opening PCM frames while `analyzer.start(...)`
-            // attaches asynchronously; `finish()` awaits `analyzerStartTask` before finalizing.
+            // Microphone tap is live and buffering into `inputStream`: enter `.recording` immediately
+            // while `analyzer.start(...)` attaches concurrently; `finish()` awaits `analyzerStartTask`.
             phase = .recording
             startMeterLoop(id: id, configuration: configuration, meterBox: meterBox)
 
@@ -504,7 +339,7 @@ public final class LiveSpeechSession {
             fail(speechError, id: id)
         } catch is CancellationError {
             if runID == id {
-                cleanup(cancelAnalyzer: true, keepAliveSeconds: keepAliveSeconds)
+                cleanup(cancelAnalyzer: true)
             }
         } catch {
             fail(.audioEngineUnavailable, id: id)
@@ -607,14 +442,13 @@ public final class LiveSpeechSession {
     private func fail(_ speechError: LiveSpeechError, id: UUID) {
         guard runID == id else { return }
         error = speechError
-        cleanup(cancelAnalyzer: true, keepAliveSeconds: nil)
+        cleanup(cancelAnalyzer: true)
         onError?(speechError)
     }
 
-    private func cleanup(cancelAnalyzer: Bool, keepAliveSeconds: TimeInterval?) {
+    private func cleanup(cancelAnalyzer: Bool) {
         runID = nil
-        activeConfiguration = nil
-        capture?.stop(keepAliveSeconds: keepAliveSeconds)
+        capture?.stop()
         capture = nil
         startupTask?.cancel()
         startupTask = nil
@@ -643,15 +477,6 @@ public final class LiveSpeechSession {
             audioLevels = Array(repeating: AudioMeter.baselineLevel, count: audioLevels.count)
         }
         phase = .idle
-    }
-
-    private static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
-        SpeechTranscriber(
-            locale: locale,
-            transcriptionOptions: [],
-            reportingOptions: [.volatileResults, .fastResults],
-            attributeOptions: []
-        )
     }
 
     private static func requestMicrophonePermission() async -> Bool {

@@ -131,25 +131,6 @@ struct LiveSpeechKitTests {
         #expect(session.transcript == "")
     }
 
-    @Test("LiveSpeechSession prewarm and cooldown are safe while idle and default warm keep-alive is configured")
-    @MainActor
-    func prewarmAndCooldownSafety() async {
-        let defaultConfig = LiveSpeechConfiguration()
-        #expect(defaultConfig.audioSessionWarmKeepAlive == .seconds(20))
-
-        let customConfig = LiveSpeechConfiguration(
-            language: .chinese,
-            audioSessionWarmKeepAlive: nil
-        )
-        #expect(customConfig.audioSessionWarmKeepAlive == nil)
-
-        let session = LiveSpeechSession(audioLevelHistoryCount: 8)
-        session.prewarm(defaultConfig)
-        session.cooldown()
-        #expect(session.phase == .idle)
-        #expect(!session.isBusy)
-    }
-
     @Test("LiveSpeechLanguage.resolve prioritizes manual choice, preferred languages, then region")
     func languageResolution() {
         #expect(
