@@ -2,6 +2,9 @@
 import Foundation
 import os
 import Speech
+#if os(iOS)
+import UIKit
+#endif
 
 /// Normalized microphone loudness calculator (0.12...1.0 range for waveform UI).
 public enum AudioMeter: Sendable {
@@ -38,6 +41,120 @@ final class AudioMeterBox: Sendable {
     }
 }
 
+#if os(iOS)
+/// Manages short-lived warm keep-alive for `AVAudioSession` strictly on `AudioCaptureEngine.audioQueue`.
+/// Stopping `AVAudioEngine` immediately turns off the iOS microphone indicator; keeping `AVAudioSession`
+/// warm for a brief idle window eliminates 300-500ms hardware activation latency on back-to-back turns.
+private final class AudioSessionKeeper: @unchecked Sendable {
+    static let shared = AudioSessionKeeper()
+
+    private var isActive = false
+    private var activeCategory: LiveSpeechConfiguration.AudioSessionCategory?
+    private var activeCaptureCount = 0
+    private var pendingDeactivate: DispatchWorkItem?
+    private var observersInstalled = false
+
+    func acquireOnQueue(
+        category: LiveSpeechConfiguration.AudioSessionCategory,
+        queue: DispatchQueue
+    ) throws {
+        installLifecycleObserversIfNeeded(queue: queue)
+        pendingDeactivate?.cancel()
+        pendingDeactivate = nil
+
+        let session = AVAudioSession.sharedInstance()
+        if !isActive || activeCategory != category {
+            switch category {
+            case .record:
+                try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+            case .playAndRecord:
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .measurement,
+                    options: [.defaultToSpeaker, .duckOthers]
+                )
+            }
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            isActive = true
+            activeCategory = category
+        }
+        activeCaptureCount += 1
+    }
+
+    func releaseOnQueue(keepAlive: TimeInterval?, queue: DispatchQueue) {
+        activeCaptureCount = max(0, activeCaptureCount - 1)
+        guard activeCaptureCount == 0, isActive else { return }
+
+        pendingDeactivate?.cancel()
+        pendingDeactivate = nil
+
+        let session = AVAudioSession.sharedInstance()
+        // Never keep ducking active if another app (e.g. Music/Podcasts) is currently playing.
+        if let delay = keepAlive, delay > 0, !session.isOtherAudioPlaying {
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self, self.activeCaptureCount == 0 else { return }
+                self.deactivateNowOnQueue()
+            }
+            pendingDeactivate = workItem
+            queue.asyncAfter(deadline: .now() + delay, execute: workItem)
+        } else {
+            deactivateNowOnQueue()
+        }
+    }
+
+    func deactivateIfIdleOnQueue() {
+        pendingDeactivate?.cancel()
+        pendingDeactivate = nil
+        guard activeCaptureCount == 0 else { return }
+        deactivateNowOnQueue()
+    }
+
+    private func deactivateNowOnQueue() {
+        guard isActive else { return }
+        isActive = false
+        activeCategory = nil
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            // Audio session deactivation can fail if another route took ownership; safe to ignore.
+        }
+    }
+
+    private func installLifecycleObserversIfNeeded(queue: DispatchQueue) {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            queue.async {
+                self?.deactivateIfIdleOnQueue()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: rawType) == .began else {
+                return
+            }
+            queue.async {
+                // System interrupted our audio session; mark inactive so the next turn re-activates cleanly.
+                self?.pendingDeactivate?.cancel()
+                self?.pendingDeactivate = nil
+                self?.isActive = false
+                self?.activeCategory = nil
+            }
+        }
+    }
+}
+#endif
+
 /// Captures microphone audio on a dedicated serial background queue, safely copies or resamples
 /// each PCM buffer into `SpeechAnalyzer`'s preferred format, and exposes an `AsyncStream<AnalyzerInput>`.
 final class AudioCaptureEngine: @unchecked Sendable {
@@ -53,10 +170,19 @@ final class AudioCaptureEngine: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var inputFormat: AVAudioFormat?
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
-    private var sessionActivated = false
+    private var sessionAcquired = false
 
     init(category: LiveSpeechConfiguration.AudioSessionCategory) {
         self.category = category
+    }
+
+    /// Immediately deactivates any warm kept-alive `AVAudioSession` if no capture is currently active.
+    static func deactivateAudioSessionIfIdle() {
+        #if os(iOS)
+        Self.audioQueue.async {
+            AudioSessionKeeper.shared.deactivateIfIdleOnQueue()
+        }
+        #endif
     }
 
     /// Activates the audio session (on iOS), initializes `AVAudioEngine`, and returns the hardware input format
@@ -72,7 +198,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
                     let format = try self.prepareOnQueue()
                     continuation.resume(returning: format)
                 } catch {
-                    self.teardownOnQueue()
+                    self.teardownOnQueue(keepAliveSeconds: nil)
                     continuation.resume(throwing: error)
                 }
             }
@@ -92,14 +218,14 @@ final class AudioCaptureEngine: @unchecked Sendable {
                     let stream = try self.startOnQueue(targetFormat: targetFormat)
                     continuation.resume(returning: (stream, self.meterBox))
                 } catch {
-                    self.teardownOnQueue()
+                    self.teardownOnQueue(keepAliveSeconds: nil)
                     continuation.resume(throwing: error)
                 }
             }
         }
     }
 
-    func stop() {
+    func stop(keepAliveSeconds: TimeInterval? = nil) {
         let alreadyStopped = stoppedFlag.withLock { flag -> Bool in
             if flag { return true }
             flag = true
@@ -108,25 +234,14 @@ final class AudioCaptureEngine: @unchecked Sendable {
         guard !alreadyStopped else { return }
 
         Self.audioQueue.async {
-            self.teardownOnQueue()
+            self.teardownOnQueue(keepAliveSeconds: keepAliveSeconds)
         }
     }
 
     private func prepareOnQueue() throws -> AVAudioFormat {
         #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        switch category {
-        case .record:
-            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-        case .playAndRecord:
-            try session.setCategory(
-                .playAndRecord,
-                mode: .measurement,
-                options: [.defaultToSpeaker, .duckOthers]
-            )
-        }
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
-        sessionActivated = true
+        try AudioSessionKeeper.shared.acquireOnQueue(category: category, queue: Self.audioQueue)
+        sessionAcquired = true
         #endif
 
         let engine = AVAudioEngine()
@@ -178,7 +293,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
         return stream
     }
 
-    private func teardownOnQueue() {
+    private func teardownOnQueue(keepAliveSeconds: TimeInterval?) {
         let activeEngine = engine
         let activeContinuation = continuation
         engine = nil
@@ -192,13 +307,9 @@ final class AudioCaptureEngine: @unchecked Sendable {
         activeContinuation?.finish()
 
         #if os(iOS)
-        if sessionActivated {
-            sessionActivated = false
-            do {
-                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            } catch {
-                // Audio session deactivation can fail if another route took ownership; safe to ignore during teardown.
-            }
+        if sessionAcquired {
+            sessionAcquired = false
+            AudioSessionKeeper.shared.releaseOnQueue(keepAlive: keepAliveSeconds, queue: Self.audioQueue)
         }
         #endif
     }
