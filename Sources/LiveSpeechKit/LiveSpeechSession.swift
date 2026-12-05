@@ -75,12 +75,7 @@ public final class LiveSpeechSession {
               let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
             return
         }
-        let transcriber = SpeechTranscriber(
-            locale: resolved,
-            transcriptionOptions: [],
-            reportingOptions: [.volatileResults, .fastResults],
-            attributeOptions: []
-        )
+        let transcriber = makeTranscriber(locale: resolved)
         guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
             return
         }
@@ -208,9 +203,9 @@ public final class LiveSpeechSession {
         }
 
         // Start audio session & engine setup in parallel with Speech locale/model checks.
-        let capture = AudioCaptureEngine(category: configuration.audioSessionCategory)
+        var capture = AudioCaptureEngine(category: configuration.audioSessionCategory)
         self.capture = capture
-        async let inputFormatTask: AVAudioFormat = capture.prepareInputFormat()
+        var inputFormatTask = Self.prepareInputFormatTask(for: capture)
 
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: configuration.locale) else {
             capture.stop()
@@ -223,12 +218,7 @@ public final class LiveSpeechSession {
         }
         resolvedLocale = locale
 
-        let transcriber = SpeechTranscriber(
-            locale: locale,
-            transcriptionOptions: [],
-            reportingOptions: [.volatileResults, .fastResults],
-            attributeOptions: []
-        )
+        let transcriber = Self.makeTranscriber(locale: locale)
 
         let assetStatus = await AssetInventory.status(forModules: [transcriber])
         guard runID == id else {
@@ -243,17 +233,27 @@ public final class LiveSpeechSession {
             return
         case .supported, .downloading:
             phase = .downloading
+            // Release the audio session for the (potentially long) download so other apps' audio
+            // is not ducked the whole time; a fresh capture engine is prepared once the model is ready.
+            capture.stop()
             do {
-                if let installRequest = try await AssetInventory.assetInstallationRequest(
-                    supporting: [transcriber]
-                ) {
-                    try await installRequest.downloadAndInstall()
-                }
+                // Runs in the process-wide installer, so cancelling this session (e.g. a released
+                // hold-to-talk button) does not abort the download; the next session joins it.
+                try await LiveSpeechModelInstaller.shared.install(locale)
             } catch {
-                capture.stop()
-                fail(.modelDownloadFailed(error.localizedDescription), id: id)
+                guard runID == id else { return }
+                let message = (error as? LiveSpeechError).flatMap { error -> String? in
+                    if case .modelDownloadFailed(let message) = error { return message }
+                    return nil
+                } ?? error.localizedDescription
+                fail(.modelDownloadFailed(message), id: id)
                 return
             }
+            guard runID == id else { return }
+            let freshCapture = AudioCaptureEngine(category: configuration.audioSessionCategory)
+            capture = freshCapture
+            self.capture = freshCapture
+            inputFormatTask = Self.prepareInputFormatTask(for: freshCapture)
         case .installed:
             break
         @unknown default:
@@ -289,7 +289,7 @@ public final class LiveSpeechSession {
         }
 
         do {
-            let inputFormat = try await inputFormatTask
+            let inputFormat = try await inputFormatTask.value
             guard runID == id else {
                 capture.stop()
                 await analyzer.cancelAndFinishNow()
@@ -477,6 +477,21 @@ public final class LiveSpeechSession {
             audioLevels = Array(repeating: AudioMeter.baselineLevel, count: audioLevels.count)
         }
         phase = .idle
+    }
+
+    /// Single source of truth for transcriber options, so asset status checks, downloads, prewarming,
+    /// and live sessions all refer to the exact same model assets.
+    nonisolated static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
+        SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: []
+        )
+    }
+
+    private static func prepareInputFormatTask(for capture: AudioCaptureEngine) -> Task<AVAudioFormat, Error> {
+        Task { try await capture.prepareInputFormat() }
     }
 
     private static func requestMicrophonePermission() async -> Bool {

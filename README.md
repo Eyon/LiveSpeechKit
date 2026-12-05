@@ -24,7 +24,7 @@ Add `LiveSpeechKit` via Swift Package Manager:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Eyon/LiveSpeechKit.git", from: "0.2.0")
+    .package(url: "https://github.com/Eyon/LiveSpeechKit.git", from: "0.4.0")
 ]
 ```
 
@@ -35,14 +35,26 @@ import LiveSpeechKit
 
 @State private var speech = LiveSpeechSession()
 
-// Start listening immediately (auto-resolves language from system preferences or pass an explicit LiveSpeechLanguage)
+// Resolve against what this device can actually transcribe (skips e.g. ru/ar/nl/sv when unavailable,
+// keeps regional variants like pt-PT / es-MX / en-GB, maps zh-Hant to zh-TW)
+let resolution = await LiveSpeechLanguage.resolvedSupportedPreference()
+if resolution.isFallback {
+    // Tell the user why speech is recognized in `resolution.language`
+}
+
+// Start listening immediately
 speech.start(
     LiveSpeechConfiguration(
-        language: .resolvedPreference(),
+        locale: resolution.locale,
         maxDuration: .seconds(60),
         contextualStrings: ["Purintor", "Typst"]
     )
 )
+
+// Model downloads run in a shared installer that outlives sessions: cancelling a session
+// mid-download does not abort it. Prefetch after a language change and observe progress:
+LiveSpeechModelInstaller.shared.prefetch(resolution.locale)
+let progress = LiveSpeechModelInstaller.shared.progress(for: resolution.locale)
 
 // Stop and await the finalized transcript
 let result = await speech.finish()

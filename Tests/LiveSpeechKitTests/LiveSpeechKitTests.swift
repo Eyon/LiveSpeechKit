@@ -145,5 +145,100 @@ struct LiveSpeechKitTests {
         #expect(
             LiveSpeechLanguage.resolve(manual: nil, preferredLanguages: ["th-TH"], regionCode: "AU") == .english
         )
+        #expect(
+            LiveSpeechLanguage.resolve(manual: nil, preferredLanguages: ["nl-NL", "en-NL"], regionCode: "NL") == .dutch
+        )
+        #expect(
+            LiveSpeechLanguage.resolve(
+                manual: nil,
+                preferredLanguages: ["nl-NL", "en-NL"],
+                regionCode: "NL",
+                isSupported: { $0 != .dutch }
+            ) == .english
+        )
+    }
+
+    @Test("LiveSpeechLanguage.match splits Chinese by script")
+    func chineseScriptMatching() {
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh-Hans-CN") == .chinese)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh") == .chinese)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh-SG") == .chinese)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh-Hant-TW") == .chineseTraditional)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh-TW") == .chineseTraditional)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh-HK") == .chineseTraditional)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "zh-Hant-HK") == .chineseTraditional)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "yue-Hant-HK") == nil)
+        #expect(LiveSpeechLanguage.match(languageIdentifier: "pt-PT") == .portuguese)
+    }
+
+    /// Mirrors `SpeechTranscriber.supportedLocales` observed on macOS 26/27 (no nl/sv/ru/ar).
+    private static let fakeSupported: @Sendable (Locale) async -> Locale? = { locale in
+        let table: [String: String] = [
+            "zh-Hans-CN": "zh_CN", "zh-Hant-TW": "zh_TW",
+            "en-US": "en_US", "en-GB": "en_GB", "en-NL": "en_US", "en-SE": "en_US", "en-RU": "en_US",
+            "pt-BR": "pt_BR", "pt-PT": "pt_PT",
+            "es-ES": "es_ES", "es-MX": "es_MX", "es-US": "es_US",
+            "ja-JP": "ja_JP", "fr-FR": "fr_FR", "de-DE": "de_DE",
+        ]
+        return table[locale.identifier(.bcp47)].map(Locale.init(identifier:))
+    }
+
+    @Test("resolveSupported skips unsupported languages and reports why")
+    func supportedResolutionFallback() async {
+        let dutch = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["nl-NL", "en-NL"], regionCode: "NL", supportedLocale: Self.fakeSupported
+        )
+        #expect(dutch.language == .english)
+        #expect(dutch.isSupported)
+        #expect(dutch.unavailablePreferredLanguage == "nl-NL")
+
+        let russianOnly = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["ru-RU"], regionCode: "RU", supportedLocale: Self.fakeSupported
+        )
+        #expect(russianOnly.language == .english)
+        #expect(russianOnly.source == .fallback)
+        #expect(russianOnly.unavailablePreferredLanguage == "ru-RU")
+
+        let manualRussian = await LiveSpeechLanguage.resolveSupported(
+            manual: "ru", preferredLanguages: ["ja-JP"], regionCode: "JP", supportedLocale: Self.fakeSupported
+        )
+        #expect(manualRussian.language == .japanese)
+        #expect(manualRussian.unavailableManualLanguage == .russian)
+        #expect(manualRussian.unavailablePreferredLanguage == nil)
+
+        let english = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["en-US"], regionCode: "US", supportedLocale: Self.fakeSupported
+        )
+        #expect(english.isFallback == false)
+        #expect(english.source == .preferredLanguage)
+    }
+
+    @Test("resolveSupported keeps regional variants and explicit Chinese scripts")
+    func supportedResolutionVariants() async {
+        let pt = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["pt-PT"], regionCode: "PT", supportedLocale: Self.fakeSupported
+        )
+        #expect(pt.locale.identifier == "pt_PT")
+
+        let es = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["es"], regionCode: "MX", supportedLocale: Self.fakeSupported
+        )
+        #expect(es.locale.identifier == "es_MX")
+
+        let manualEs = await LiveSpeechLanguage.resolveSupported(
+            manual: "es", preferredLanguages: ["en-US"], regionCode: "US", supportedLocale: Self.fakeSupported
+        )
+        #expect(manualEs.locale.identifier == "es_US")
+
+        let hk = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["zh-Hant-HK"], regionCode: "HK", supportedLocale: Self.fakeSupported
+        )
+        #expect(hk.language == .chineseTraditional)
+        #expect(hk.locale.identifier == "zh_TW")
+
+        let gb = await LiveSpeechLanguage.resolveSupported(
+            manual: nil, preferredLanguages: ["en-GB"], regionCode: "GB", supportedLocale: Self.fakeSupported
+        )
+        #expect(gb.locale.identifier == "en_GB")
     }
 }
